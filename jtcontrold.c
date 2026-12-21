@@ -375,9 +375,16 @@ jt_ctl_send(const char *line)
 static bool
 jt_allowed(const char *line)
 {
-	return !strncmp(line, "pointer ", 8)
-		|| !strncmp(line, "key ", 4)
-		|| !strncmp(line, "text ", 5);
+	switch (line[0]) {
+	case 'p':
+		return !strncmp(line, "pointer ", 8);
+	case 'k':
+		return !strncmp(line, "key ", 4);
+	case 't':
+		return !strncmp(line, "text ", 5);
+	default:
+		return false;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -600,6 +607,64 @@ jt_delta_scanf(const char *line, double *dx, double *dy)
 	return parsed;
 }
 
+/* strtod() fast path for plain decimals ("12.5", "-0.25"): the shape of
+ * every pointer delta.  The value is exact: for a mantissa that fits in a
+ * double and a power of ten that is exactly representable, one IEEE
+ * division rounds the same exact real number strtod() rounds.  Anything
+ * else (exponents, hex floats, inf/nan, huge or very precise numbers)
+ * falls back to strtod() so the accepted grammar does not change. */
+static double
+jt_strtod_fast(const char *text, char **end)
+{
+	const char *p = text;
+	while (isspace((unsigned char)*p)) {
+		p++;
+	}
+	bool neg = false;
+	if (*p == '+' || *p == '-') {
+		neg = *p == '-';
+		p++;
+	}
+	uint64_t mantissa = 0;
+	int digits = 0;
+	int fraction = 0;
+	while (*p >= '0' && *p <= '9') {
+		if (mantissa > (UINT64_MAX - 9) / 10) {
+			return strtod(text, end);
+		}
+		mantissa = mantissa * 10 + (uint64_t)(*p - '0');
+		digits++;
+		p++;
+	}
+	if (*p == '.') {
+		p++;
+		while (*p >= '0' && *p <= '9') {
+			if (mantissa > (UINT64_MAX - 9) / 10) {
+				return strtod(text, end);
+			}
+			mantissa = mantissa * 10 + (uint64_t)(*p - '0');
+			digits++;
+			fraction++;
+			p++;
+		}
+	}
+	if (digits == 0 || *p == 'e' || *p == 'E' || *p == 'x' || *p == 'X'
+			|| mantissa > (1ULL << 53) || fraction > 22) {
+		return strtod(text, end);
+	}
+	static const double pow10[] = {
+		1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+		1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21,
+		1e22,
+	};
+	double value = (double)mantissa;
+	if (fraction) {
+		value /= pow10[fraction];
+	}
+	*end = (char *)p;
+	return neg ? -value : value;
+}
+
 static int
 jt_parse_delta(const char *line, double *dx, double *dy)
 {
@@ -616,7 +681,7 @@ jt_parse_delta(const char *line, double *dx, double *dy)
 	 * number ends in anything but whitespace the input is malformed or
 	 * unusual enough to let sscanf() decide. */
 	char *end;
-	double x = strtod(value, &end);
+	double x = jt_strtod_fast(value, &end);
 	if (end == value) {
 		return 0;
 	}
@@ -624,7 +689,7 @@ jt_parse_delta(const char *line, double *dx, double *dy)
 		return jt_delta_scanf(line, dx, dy);
 	}
 	value = end;
-	double y = strtod(value, &end);
+	double y = jt_strtod_fast(value, &end);
 	if (end == value) {
 		*dx = x;
 		return 1;
@@ -864,7 +929,7 @@ jt_parse_pair(const char *text, double *dx, double *dy)
 {
 	const char *value = jt_skip_word(jt_skip_word(text));
 	char *end;
-	double x = strtod(value, &end);
+	double x = jt_strtod_fast(value, &end);
 	if (end == value) {
 		return 0;
 	}
@@ -872,7 +937,7 @@ jt_parse_pair(const char *text, double *dx, double *dy)
 		goto slow;
 	}
 	value = end;
-	double y = strtod(value, &end);
+	double y = jt_strtod_fast(value, &end);
 	if (end == value) {
 		*dx = x;
 		return 1;
