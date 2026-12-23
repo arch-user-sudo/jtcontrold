@@ -71,6 +71,11 @@
 #define JTCONTROL_MAX_CLIENTS 16
 #define JTCONTROL_NAME_MAX 64
 #define JTCONTROL_TOKEN_MAX 128
+/* Datagrams handled per poll wake.  Draining the whole kernel queue in one
+ * go lets a motion flood starve the TCP clients (keys, buttons, scroll) for
+ * as long as the flood lasts; a bounded batch keeps every input fd served
+ * on each iteration at the cost of a few more compositor writes. */
+#define JTCONTROL_UDP_DRAIN_MAX 64
 
 struct jtcontrol_client {
 	int fd;
@@ -1100,7 +1105,8 @@ jt_udp_drain(int fd)
 	double scroll_y[JTCONTROL_MAX_CLIENTS] = {0};
 	bool touched[JTCONTROL_MAX_CLIENTS] = {false};
 
-	while (true) {
+	int drained = 0;
+	while (drained < JTCONTROL_UDP_DRAIN_MAX) {
 		char buf[256];
 		struct sockaddr_storage from;
 		socklen_t from_len = sizeof(from);
@@ -1109,6 +1115,7 @@ jt_udp_drain(int fd)
 		if (n <= 0) {
 			break;
 		}
+		drained++;
 		buf[n] = '\0';
 
 		if (!strncmp(buf, "JTCONTROL-DISCOVER", 18)) {
