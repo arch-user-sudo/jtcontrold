@@ -127,6 +127,14 @@ jt_signal_stop(int signal)
 	jt_running = 0;
 }
 
+/* C-locale isspace() without the locale table lookup; the daemon never
+ * calls setlocale(), so this is exactly what isspace() returns. */
+static inline bool
+jt_isspace(char c)
+{
+	return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 static void
 jt_trim(char *text)
 {
@@ -134,17 +142,19 @@ jt_trim(char *text)
 	while (*start == ' ' || *start == '\t') {
 		start++;
 	}
-	if (start != text) {
-		memmove(text, start, strlen(start) + 1);
-	}
-	size_t len = strlen(text);
-	while (len > 0) {
-		char c = text[len - 1];
+	char *end = start + strlen(start);
+	while (end > start) {
+		char c = end[-1];
 		if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
 			break;
 		}
-		text[--len] = '\0';
+		end--;
 	}
+	size_t len = (size_t)(end - start);
+	if (start != text) {
+		memmove(text, start, len);
+	}
+	text[len] = '\0';
 }
 
 /* ------------------------------------------------------------------ */
@@ -574,6 +584,103 @@ jt_client_line(struct jtcontrol_client *client, char *line)
 	}
 }
 
+/* Exact "%.2f" for |value| < 2^31 using integer math: the binary value is
+ * scaled by 100 exactly and rounded to the nearest hundredth, ties to
+ * even, exactly like printf.  Returns false when the value is outside that
+ * range (huge, inf, nan) so the caller can fall back to printf. */
+static bool
+jt_format_hundredths(char *out, size_t size, double value)
+{
+	uint64_t bits;
+	memcpy(&bits, &value, sizeof(bits));
+	bool negative = (bits >> 63) != 0;
+	int exponent = (int)((bits >> 52) & 0x7ff);
+	uint64_t fraction = bits & ((1ull << 52) - 1);
+	if (size < 24 || exponent == 0x7ff) {
+		return false; /* inf/nan */
+	}
+	uint64_t mantissa;
+	int exp;
+	if (exponent == 0) {
+		mantissa = fraction;
+		exp = -1074;
+	} else {
+		mantissa = fraction | (1ull << 52);
+		exp = exponent - 1075;
+	}
+	/* |value| = mantissa * 2^exp; only values below 2^31 are handled. */
+	if (exp >= 0) {
+		if (exp >= 31 || mantissa >= (1ull << (31 - exp))) {
+			return false;
+		}
+	} else if (exp > -32 && mantissa >= (1ull << (31 - exp))) {
+		return false;
+	}
+	uint64_t scaled = mantissa * 100;
+	uint64_t hundredths;
+	if (exp >= 0) {
+		hundredths = scaled << exp;
+	} else {
+		int shift = -exp;
+		if (shift >= 64) {
+			hundredths = 0;
+		} else {
+			hundredths = scaled >> shift;
+			uint64_t rest = scaled & ((1ull << shift) - 1);
+			uint64_t divisor = 1ull << shift;
+			/* Round to nearest, ties to even. */
+			if (rest > divisor - rest
+					|| (rest == divisor / 2
+						&& (hundredths & 1))) {
+				hundredths++;
+			}
+		}
+	}
+	char *p = out;
+	if (negative) {
+		*p++ = '-';
+	}
+	uint64_t whole = hundredths / 100;
+	uint64_t cents = hundredths % 100;
+	char digits[20];
+	int used = 0;
+	do {
+		digits[used++] = (char)('0' + whole % 10);
+		whole /= 10;
+	} while (whole);
+	while (used > 0) {
+		*p++ = digits[--used];
+	}
+	*p++ = '.';
+	*p++ = (char)('0' + cents / 10);
+	*p++ = (char)('0' + cents % 10);
+	*p = '\0';
+	return true;
+}
+
+/* "<command> X Y<suffix>" with %.2f numbers; snprintf covers values the
+ * integer path does not handle. */
+static void
+jt_format_motion(char *out, size_t size, const char *command,
+		double x, double y, const char *suffix)
+{
+	char xs[24];
+	char ys[24];
+	if (size >= 64 && jt_format_hundredths(xs, sizeof(xs), x)
+			&& jt_format_hundredths(ys, sizeof(ys), y)) {
+		/* Worst case fits: 14 (command) + 14 + 14 (numbers)
+		 * + 7 (suffix) + 2 spaces + NUL = 52. */
+		char *p = stpcpy(out, command);
+		*p++ = ' ';
+		p = stpcpy(p, xs);
+		*p++ = ' ';
+		p = stpcpy(p, ys);
+		stpcpy(p, suffix);
+	} else {
+		snprintf(out, size, "%s %.2f %.2f%s", command, x, y, suffix);
+	}
+}
+
 static void
 jt_client_flush_motion(double *move_x, double *move_y,
 		double *scroll_x, double *scroll_y, bool *pending)
@@ -583,13 +690,13 @@ jt_client_flush_motion(double *move_x, double *move_y,
 	}
 	char line[64];
 	if (*move_x != 0 || *move_y != 0) {
-		snprintf(line, sizeof(line), "pointer move %.2f %.2f",
-			*move_x, *move_y);
+		jt_format_motion(line, sizeof(line), "pointer move",
+			*move_x, *move_y, "");
 		jt_ctl_send(line);
 	}
 	if (*scroll_x != 0 || *scroll_y != 0) {
-		snprintf(line, sizeof(line),
-			"pointer scroll %.2f %.2f finger", *scroll_x, *scroll_y);
+		jt_format_motion(line, sizeof(line), "pointer scroll",
+			*scroll_x, *scroll_y, " finger");
 		jt_ctl_send(line);
 	}
 	*move_x = 0;
@@ -621,7 +728,7 @@ static double
 jt_strtod_fast(const char *text, char **end)
 {
 	const char *p = text;
-	while (isspace((unsigned char)*p)) {
+	while (jt_isspace(*p)) {
 		p++;
 	}
 	bool neg = false;
@@ -689,7 +796,7 @@ jt_parse_delta(const char *line, double *dx, double *dy)
 	if (end == value) {
 		return 0;
 	}
-	if (*end && !isspace((unsigned char)*end)) {
+	if (*end && !jt_isspace(*end)) {
 		return jt_delta_scanf(line, dx, dy);
 	}
 	value = end;
@@ -698,7 +805,7 @@ jt_parse_delta(const char *line, double *dx, double *dy)
 		*dx = x;
 		return 1;
 	}
-	if (*end && !isspace((unsigned char)*end)) {
+	if (*end && !jt_isspace(*end)) {
 		return jt_delta_scanf(line, dx, dy);
 	}
 	*dx = x;
@@ -899,45 +1006,32 @@ jt_local_listen(void)
 static const char *
 jt_word(const char *text, char *out, size_t size)
 {
-	while (isspace((unsigned char)*text)) {
+	while (jt_isspace(*text)) {
 		text++;
 	}
 	if (!*text) {
 		return NULL;
 	}
 	size_t used = 0;
-	while (*text && !isspace((unsigned char)*text) && used + 1 < size) {
+	while (*text && !jt_isspace(*text) && used + 1 < size) {
 		out[used++] = *text++;
 	}
 	out[used] = '\0';
 	return text;
 }
 
-/* Skips one word like sscanf's unbounded "%*s". */
-static const char *
-jt_skip_word(const char *text)
-{
-	while (isspace((unsigned char)*text)) {
-		text++;
-	}
-	while (*text && !isspace((unsigned char)*text)) {
-		text++;
-	}
-	return text;
-}
-
-/* Two doubles after two words -> number parsed, same acceptance as
- * sscanf("%*s %*s %lf %lf"). */
+/* Two doubles right after the command words -> number parsed, same
+ * acceptance as sscanf("%lf %lf"). */
 static int
 jt_parse_pair(const char *text, double *dx, double *dy)
 {
-	const char *value = jt_skip_word(jt_skip_word(text));
+	const char *value = text;
 	char *end;
 	double x = jt_strtod_fast(value, &end);
 	if (end == value) {
 		return 0;
 	}
-	if (*end && !isspace((unsigned char)*end)) {
+	if (*end && !jt_isspace(*end)) {
 		goto slow;
 	}
 	value = end;
@@ -946,7 +1040,7 @@ jt_parse_pair(const char *text, double *dx, double *dy)
 		*dx = x;
 		return 1;
 	}
-	if (*end && !isspace((unsigned char)*end)) {
+	if (*end && !jt_isspace(*end)) {
 		goto slow;
 	}
 	*dx = x;
@@ -955,8 +1049,7 @@ jt_parse_pair(const char *text, double *dx, double *dy)
 slow:
 	{
 		double slow_x = 0, slow_y = 0;
-		int parsed = sscanf(text, "%*s %*s %lf %lf",
-			&slow_x, &slow_y);
+		int parsed = sscanf(text, "%lf %lf", &slow_x, &slow_y);
 		*dx = slow_x;
 		*dy = slow_y;
 		return parsed;
@@ -1039,7 +1132,10 @@ jt_udp_drain(int fd)
 		char type[8];
 		char session[16];
 		const char *word = jt_word(buf, type, sizeof(type));
-		if (!word || !jt_word(word, session, sizeof(session))) {
+		if (word) {
+			word = jt_word(word, session, sizeof(session));
+		}
+		if (!word) {
 			continue;
 		}
 		const struct sockaddr_in *from_in =
@@ -1064,7 +1160,7 @@ jt_udp_drain(int fd)
 		}
 
 		double dx = 0, dy = 0;
-		if (jt_parse_pair(buf, &dx, &dy) != 2) {
+		if (jt_parse_pair(word, &dx, &dy) != 2) {
 			continue;
 		}
 		if (!strcmp(type, "MOTION")) {
@@ -1084,14 +1180,14 @@ jt_udp_drain(int fd)
 		}
 		char line[64];
 		if (move_x[i] != 0 || move_y[i] != 0) {
-			snprintf(line, sizeof(line), "pointer move %.2f %.2f",
-				move_x[i], move_y[i]);
+			jt_format_motion(line, sizeof(line), "pointer move",
+				move_x[i], move_y[i], "");
 			jt_ctl_send(line);
 		}
 		if (scroll_x[i] != 0 || scroll_y[i] != 0) {
-			snprintf(line, sizeof(line),
-				"pointer scroll %.2f %.2f finger",
-				scroll_x[i], scroll_y[i]);
+			jt_format_motion(line, sizeof(line),
+				"pointer scroll", scroll_x[i], scroll_y[i],
+				" finger");
 			jt_ctl_send(line);
 		}
 	}
