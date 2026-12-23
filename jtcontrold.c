@@ -16,6 +16,7 @@
  *                      pointer move|abs|button|scroll ...
  *                      key <keysym> down|up|tap
  *                      text <utf-8 text>
+ *                      hub
  *                      PING
  *   daemon -> client:  JTCONTROL 1 <id> <name> <port> <accent> <auth> <rainbow>
  *                      OK | ERR <reason> | PONG
@@ -382,6 +383,9 @@ jt_allowed(const char *line)
 		return !strncmp(line, "key ", 4);
 	case 't':
 		return !strncmp(line, "text ", 5);
+	case 'h':
+		/* Opens the hub; a fixed command, not a remote shell. */
+		return !strcmp(line, "hub");
 	default:
 		return false;
 	}
